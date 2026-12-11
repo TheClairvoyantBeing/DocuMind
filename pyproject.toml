@@ -1,0 +1,76 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "documind"
+version = "0.1.0"
+description = "Windows-native, local-first document intelligence engine (3-tier parsing, LanceDB hybrid RAG, verifiable citations) tuned for 4 GB VRAM / 16 GB RAM."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+
+dependencies = [
+    # Tier 0-1 CPU parsing (MIT code; Apache-2.0 / CDLA-Permissive weights)
+    "docling>=2.15.0",
+    "pypdf>=5.0.0",
+    # Native DOCX paragraphs and table extraction (MIT)
+    "python-docx>=1.1.2",
+    # Local browser UI and multipart uploads; served on loopback only
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "python-multipart>=0.0.20",
+    # Embedded vector + full-text BM25 hybrid store (Apache-2.0)
+    "lancedb>=0.17.0",
+    "pyarrow>=17.0.0",
+    "numpy>=1.26.0",
+    # Data contracts, config, and CLI
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "typer>=0.12.0",
+    # Provider-agnostic LLM routing (cloud APIs + local Ollama GGUF)
+    "litellm>=1.55.0",
+]
+
+[project.optional-dependencies]
+# CPU ONNX BGE-M3 embeddings; reranking dependencies are added with that slice
+local-rag = [
+    "huggingface-hub>=0.26.0",
+    "onnxruntime>=1.20.0",
+    "transformers>=4.48.0",
+]
+# Isolated subprocess Tier 2 VLM-OCR fallback (Granite-Docling-258M, <= 1.4 GB VRAM)
+vlm-ocr = [
+    "transformers>=4.48.0",
+    "torch>=2.4.0",
+    "pillow>=11.0.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+    "mypy>=1.13.0",
+]
+
+[project.scripts]
+documind = "documind.cli.main:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["documind"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.mypy]
+python_version = "3.11"
+strict = false
+warn_unused_ignores = true
+ignore_missing_imports = true
+explicit_package_bases = true

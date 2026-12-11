@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+repo_root="$(git rev-parse --show-toplevel)"
+python="$repo_root/.venv/Scripts/python.exe"
+
+if [ ! -x "$python" ]; then
+    echo "DocuMind pre-commit: create the project environment first (see README.md)." >&2
+    exit 1
+fi
+
+cd "$repo_root"
+"$python" -m ruff check .
+"$python" -m mypy .
+"$python" -m pytest -q
