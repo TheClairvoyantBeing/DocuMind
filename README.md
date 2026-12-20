@@ -1,4 +1,4 @@
-# DocuMind — TheClairvoyantBeing's local document notebook
+# DocuMind — Local Document Intelligence & Hybrid RAG
 
 DocuMind is a Windows-native, local-first document intelligence tool. It ingests PDF
 and DOCX files, indexes their text and layout in LanceDB, and answers questions with
@@ -129,3 +129,16 @@ DocuMind limits CPU-heavy Docling work to at most two workers, streams documents
 through page checkpoints, and keeps embeddings and reranking on CPU. GPU OCR remains
 deferred until evaluation shows a material need. See `pyproject.toml` for dependencies
 and optional extras.
+
+## Tech Stack
+
+| Layer | Component |
+| :--- | :--- |
+| Parsing & OCR | Native PDF extraction + CPU Docling layout/OCR + DOCX parsing |
+| Storage & Search | SQLite checkpoints + LanceDB dense & full-text hybrid index |
+| Local Answer Model | Ollama (`qwen2.5:3b` default; external providers optional) |
+| Tooling & Eval | Python 3.11+, `uv`, `pytest`, `ruff`, `mypy`, citation/refusal eval suite |
+
+## Additional Benchmarks
+
+`benchmarks/docling_cpu_bench.py` (ported from `seshat` as a parameterized CLI script) measures CPU-only Docling parsing throughput on any born-digital PDF: `python benchmarks/docling_cpu_bench.py --pdf path/to/file.pdf --max-pages 20`.
