@@ -5,8 +5,8 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +92,9 @@ def build_progress_payload(
     )
     stage = _resolve_stage(job, source_data, pages_parsed, pages_indexed)
     elapsed = _compute_elapsed(job)
-    progress = _compute_progress(stage, page_counts_complete, pages_total, pages_parsed, pages_indexed)
+    progress = _compute_progress(
+        stage, page_counts_complete, pages_total, pages_parsed, pages_indexed
+    )
     eta_seconds = (
         round(elapsed * (100.0 - progress) / progress)
         if progress is not None and 0 < progress < 100 and elapsed > 0
