@@ -247,22 +247,26 @@ def ingest_directory(
                 pages = _parse_file(
                     file_path,
                     extension,
-                    max_cpu_workers=max_cpu_workers,
-                    page_range=(first_page, page_count),
-                    on_page=document_progress.save_page,
-                    on_page_count=document_progress.save_page_count,
-                    on_stage=on_stage,
-                    stream_pages=True,
+                    ParseFileOptions(
+                        max_cpu_workers=max_cpu_workers,
+                        page_range=(first_page, page_count),
+                        on_page=document_progress.save_page,
+                        on_page_count=document_progress.save_page_count,
+                        on_stage=on_stage,
+                        stream_pages=True,
+                    ),
                 )
             else:
                 pages = _parse_file(
                     file_path,
                     extension,
-                    max_cpu_workers=max_cpu_workers,
-                    on_page=document_progress.save_page,
-                    on_page_count=document_progress.save_page_count,
-                    on_stage=on_stage,
-                    stream_pages=True,
+                    ParseFileOptions(
+                        max_cpu_workers=max_cpu_workers,
+                        on_page=document_progress.save_page,
+                        on_page_count=document_progress.save_page_count,
+                        on_stage=on_stage,
+                        stream_pages=True,
+                    ),
                 )
                 page_count = document_progress.page_count
                 if page_count == 0:
@@ -299,34 +303,40 @@ def ingest_directory(
     )
 
 
+@dataclass(frozen=True)
+class ParseFileOptions:
+    """Options passed when dispatching a file to the PDF or DOCX parser."""
+
+    max_cpu_workers: int
+    page_range: tuple[int, int] | None = None
+    on_page: Callable[[ParsedPage], None] | None = None
+    on_page_count: Callable[[int], None] | None = None
+    on_stage: Callable[[str], None] | None = None
+    stream_pages: bool = False
+
+
 def _parse_file(
     file_path: Path,
     extension: str,
-    *,
-    max_cpu_workers: int,
-    page_range: tuple[int, int] | None = None,
-    on_page: Callable[[ParsedPage], None] | None = None,
-    on_page_count: Callable[[int], None] | None = None,
-    on_stage: Callable[[str], None] | None = None,
-    stream_pages: bool = False,
+    options: ParseFileOptions,
 ) -> tuple[ParsedPage, ...]:
     if extension == ".pdf":
         return parse_pdf(
             file_path,
-            max_cpu_workers=max_cpu_workers,
-            page_range=page_range,
-            on_page=on_page,
-            on_page_count=on_page_count,
-            on_stage=on_stage,
-            stream_pages=stream_pages,
+            max_cpu_workers=options.max_cpu_workers,
+            page_range=options.page_range,
+            on_page=options.on_page,
+            on_page_count=options.on_page_count,
+            on_stage=options.on_stage,
+            stream_pages=options.stream_pages,
         )
     if extension == ".docx":
-        if page_range is not None and page_range != (1, 1):
+        if options.page_range is not None and options.page_range != (1, 1):
             raise ValueError("DOCX checkpoints use one logical page")
         return parse_docx(
             file_path,
-            on_page=on_page,
-            on_page_count=on_page_count,
+            on_page=options.on_page,
+            on_page_count=options.on_page_count,
         )
     raise ValueError(f"Unsupported document format: {extension}")
 

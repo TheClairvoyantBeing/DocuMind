@@ -14,9 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Extracted inline web UI HTML/CSS/JS from `documind/api/app.py` to `documind/api/static/index.html`.
+- Split background job tracking and progress aggregation from `documind/api/app.py` into `documind/api/jobs.py` (`app.py` <= 250 lines).
+- Introduced `ParseFileOptions`, `DocumentRecord`, and `PageRecord` dataclasses in `documind/ingestion/`.
 - Added bounded retry logic (`maxRetries = 10` with exponential backoff capped at 15s) to `pollProgress`.
 - Darkened `--muted` from `#73757d` to `#595b62` for improved WCAG AA contrast.
 - Added `aria-label` to the document processing progress bar.
+
+### Removed
+- Removed internal agent scaffolding under `.github/agents/`, `.github/hooks/`, and `.github/skills/`.
 
 ## [0.1.0] - 2026-12-20
 

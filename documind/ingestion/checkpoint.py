@@ -5,10 +5,37 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+
+
+@dataclass(frozen=True)
+class DocumentRecord:
+    """Structured checkpoint fields for an ingested document."""
+
+    doc_id: str
+    batch_id: str
+    file_path: str
+    sha256: str
+    file_size_bytes: int
+    status: str = "queued"
+    error_message: str | None = None
+
+
+@dataclass(frozen=True)
+class PageRecord:
+    """Structured checkpoint fields for a single document page."""
+
+    doc_id: str
+    page_number: int
+    status: str
+    parser_tier: str | None = None
+    confidence: float | None = None
+    content_json: str | None = None
+    error_message: str | None = None
 
 
 class CheckpointStore:
@@ -48,16 +75,8 @@ class CheckpointStore:
                 (batch_id, source_dir, total_files),
             )
 
-    def upsert_document(
-        self,
-        doc_id: str,
-        batch_id: str,
-        file_path: str,
-        sha256: str,
-        file_size_bytes: int,
-        status: str = "queued",
-        error_message: str | None = None,
-    ) -> None:
+    def upsert_document_record(self, record: DocumentRecord) -> None:
+        """Upsert a document checkpoint using a typed DocumentRecord."""
         with self._connect() as conn:
             conn.execute(
                 """
@@ -72,8 +91,38 @@ class CheckpointStore:
                     error_message = excluded.error_message,
                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 """,
-                (doc_id, batch_id, file_path, sha256, file_size_bytes, status, error_message),
+                (
+                    record.doc_id,
+                    record.batch_id,
+                    record.file_path,
+                    record.sha256,
+                    record.file_size_bytes,
+                    record.status,
+                    record.error_message,
+                ),
             )
+
+    def upsert_document(
+        self,
+        doc_id: str,
+        batch_id: str,
+        file_path: str,
+        sha256: str,
+        file_size_bytes: int,
+        status: str = "queued",
+        error_message: str | None = None,
+    ) -> None:
+        self.upsert_document_record(
+            DocumentRecord(
+                doc_id=doc_id,
+                batch_id=batch_id,
+                file_path=file_path,
+                sha256=sha256,
+                file_size_bytes=file_size_bytes,
+                status=status,
+                error_message=error_message,
+            )
+        )
 
     def get_document_by_hash(self, batch_id: str, sha256: str) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -108,16 +157,8 @@ class CheckpointStore:
                 (status, error_message, doc_id),
             )
 
-    def upsert_page(
-        self,
-        doc_id: str,
-        page_number: int,
-        status: str,
-        parser_tier: str | None = None,
-        confidence: float | None = None,
-        content_json: str | None = None,
-        error_message: str | None = None,
-    ) -> None:
+    def upsert_page_record(self, record: PageRecord) -> None:
+        """Upsert a page checkpoint using a typed PageRecord."""
         with self._connect() as conn:
             conn.execute(
                 """
@@ -134,8 +175,38 @@ class CheckpointStore:
                     error_message = excluded.error_message,
                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 """,
-                (doc_id, page_number, parser_tier, confidence, status, content_json, error_message),
+                (
+                    record.doc_id,
+                    record.page_number,
+                    record.parser_tier,
+                    record.confidence,
+                    record.status,
+                    record.content_json,
+                    record.error_message,
+                ),
             )
+
+    def upsert_page(
+        self,
+        doc_id: str,
+        page_number: int,
+        status: str,
+        parser_tier: str | None = None,
+        confidence: float | None = None,
+        content_json: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        self.upsert_page_record(
+            PageRecord(
+                doc_id=doc_id,
+                page_number=page_number,
+                status=status,
+                parser_tier=parser_tier,
+                confidence=confidence,
+                content_json=content_json,
+                error_message=error_message,
+            )
+        )
 
     def get_resumable_documents(self, batch_id: str) -> list[dict[str, Any]]:
         with self._connect() as conn:
