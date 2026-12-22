@@ -37,11 +37,11 @@ dependencies = [
 local-rag = [
     "huggingface-hub>=0.26.0",
     "onnxruntime>=1.20.0",
-    "transformers>=4.48.0",
+    "transformers>=5.25.0",
 ]
 # Isolated subprocess Tier 2 VLM-OCR fallback (Granite-Docling-258M, <= 1.4 GB VRAM)
 vlm-ocr = [
-    "transformers>=4.48.0",
+    "transformers>=5.25.0",
     "torch>=2.4.0",
     "pillow>=11.0.0",
 ]
