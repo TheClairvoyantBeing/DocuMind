@@ -70,7 +70,8 @@ class CpuOnnxBgeReranker:
             sess_options=options,
             providers=["CPUExecutionProvider"],
         )
-        tokenizer = AutoTokenizer.from_pretrained(
+        tokenizer_cls: Any = AutoTokenizer
+        tokenizer = tokenizer_cls.from_pretrained(
             model_path,
             local_files_only=True,
             trust_remote_code=False,

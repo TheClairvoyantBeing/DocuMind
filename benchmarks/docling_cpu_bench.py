@@ -7,12 +7,12 @@ from pathlib import Path
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
+from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions
 from docling.datamodel.base_models import InputFormat
 from docling.datamodel.pipeline_options import (
-    AcceleratorDevice,
-    AcceleratorOptions,
     PdfPipelineOptions,
     TableFormerMode,
+    TableStructureOptions,
 )
 from docling.document_converter import DocumentConverter, PdfFormatOption
 
@@ -36,7 +36,9 @@ def main() -> None:
 
     pipeline_options = PdfPipelineOptions()
     pipeline_options.do_ocr = False
-    pipeline_options.table_structure_options.mode = TableFormerMode.FAST
+    pipeline_options.table_structure_options = TableStructureOptions(
+        mode=TableFormerMode.FAST
+    )
     pipeline_options.accelerator_options = AcceleratorOptions(
         num_threads=args.threads,
         device=AcceleratorDevice.CPU,
