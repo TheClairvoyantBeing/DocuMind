@@ -350,3 +350,28 @@ def test_home_page_has_picker_and_drag_drop_chat() -> None:
     assert "/progress" in response.text
     assert 'remove.title = "Remove source from this notebook"' in response.text
     assert "rough estimate" in response.text
+
+
+def test_batch_job_manager_evicts_completed_jobs_before_active() -> None:
+    from documind.api.jobs import BatchJobManager
+
+    manager = BatchJobManager(max_jobs=3)
+    manager.register("b1", total_files=1)
+    manager.set_stage("b1", "completed")
+    manager.register("b2", total_files=1)
+    manager.set_stage("b2", "parsing")
+    manager.register("b3", total_files=1)
+    manager.set_stage("b3", "failed")
+    manager.register("b4", total_files=1)
+
+    assert len(manager) == 3
+    assert manager.snapshot("b1") is None
+    assert manager.snapshot("b2") is not None
+    assert manager.snapshot("b3") is not None
+    assert manager.snapshot("b4") is not None
+
+    manager.register("b5", total_files=1)
+    assert len(manager) == 3
+    assert manager.snapshot("b3") is None
+    assert manager.snapshot("b2") is not None
+

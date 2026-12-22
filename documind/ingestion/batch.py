@@ -1,4 +1,4 @@
-"""Fault-isolated, resumable PDF batch ingestion."""
+"""Fault-isolated, resumable PDF and DOCX batch ingestion."""
 
 from __future__ import annotations
 
@@ -32,6 +32,24 @@ class BatchResult:
 
     def to_dict(self) -> dict[str, str | int]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class ParseFileOptions:
+    """Options passed when dispatching a file to the PDF or DOCX parser."""
+
+    max_cpu_workers: int
+    page_range: tuple[int, int] | None = None
+    on_page: Callable[[ParsedPage], None] | None = None
+    on_page_count: Callable[[int], None] | None = None
+    on_stage: Callable[[str], None] | None = None
+    stream_pages: bool = False
+
+
+@dataclass(frozen=True)
+class _FileOutcome:
+    status: str  # "processed" | "skipped" | "failed"
+    pages_parsed: int = 0
 
 
 def discover_files(source_dir: str | Path) -> tuple[Path, ...]:
@@ -147,9 +165,107 @@ class _DocumentProgress:
         self.page_count = count
         self.store.set_document_page_count(self.doc_id, count)
 
-    def set_stage(self, stage: str) -> None:
-        if self.on_stage is not None:
-            self.on_stage(stage)
+
+def _parse_and_checkpoint_document(
+    store: CheckpointStore,
+    file_path: Path,
+    *,
+    doc_id: str,
+    page_count: int,
+    page_statuses: dict[int, str],
+    max_cpu_workers: int,
+    on_stage: Callable[[str], None] | None,
+) -> _FileOutcome:
+    extension = file_path.suffix.lower()
+    progress = _DocumentProgress(store, doc_id, page_statuses, on_stage)
+    page_range: tuple[int, int] | None = None
+    if page_count:
+        first_page = _first_unfinished_page(page_count, page_statuses)
+        if first_page is None:
+            store.set_document_status(doc_id, "indexed")
+            return _FileOutcome(status="skipped")
+        page_range = (first_page, page_count)
+
+    pages = _parse_file(
+        file_path,
+        extension,
+        ParseFileOptions(
+            max_cpu_workers=max_cpu_workers,
+            page_range=page_range,
+            on_page=progress.save_page,
+            on_page_count=progress.save_page_count,
+            on_stage=on_stage,
+            stream_pages=True,
+        ),
+    )
+    resolved_count = page_count or progress.page_count
+    if resolved_count == 0:
+        resolved_count = max((page.page_number for page in pages), default=0)
+        store.set_document_page_count(doc_id, resolved_count)
+
+    for page in pages:
+        progress.save_page(page)
+    if _first_unfinished_page(resolved_count, store.get_page_statuses(doc_id)) is not None:
+        raise RuntimeError(f"Parser returned incomplete pages for {file_path.name}")
+    store.set_document_status(doc_id, "indexed")
+    return _FileOutcome(status="processed", pages_parsed=progress.pages_parsed)
+
+
+def _ingest_single_file(
+    store: CheckpointStore,
+    batch_id: str,
+    file_path: Path,
+    *,
+    max_cpu_workers: int,
+    on_stage: Callable[[str], None] | None,
+) -> _FileOutcome:
+    if on_stage is not None:
+        on_stage("parsing")
+    resolved_path = str(file_path.resolve())
+    try:
+        file_hash, file_size = _hash_file(file_path)
+    except OSError as error:
+        _record_hash_failure(store, batch_id, file_path, error)
+        return _FileOutcome(status="failed")
+
+    existing = store.get_document_by_hash(batch_id, file_hash)
+    if existing is not None and existing["status"] == "indexed":
+        return _FileOutcome(status="skipped")
+
+    doc_id = str(existing["doc_id"]) if existing is not None else _document_id(batch_id, file_hash)
+    extension = file_path.suffix.lower()
+    if extension not in SUPPORTED_EXTENSIONS:
+        error_message = (
+            f"Unsupported file extension {extension or '(none)'}; "
+            "supported formats are PDF and DOCX."
+        )
+        store.upsert_document(
+            doc_id, batch_id, resolved_path, file_hash, file_size,
+            status="failed", error_message=error_message,
+        )
+        logger.warning("%s: %s", error_message, file_path)
+        return _FileOutcome(status="failed")
+
+    store.upsert_document(
+        doc_id, batch_id, resolved_path, file_hash, file_size, status="processing"
+    )
+    try:
+        page_statuses = store.get_page_statuses(doc_id)
+        document = store.get_document_by_hash(batch_id, file_hash)
+        page_count = int(document["page_count"] or 0) if document else 0
+        return _parse_and_checkpoint_document(
+            store,
+            file_path,
+            doc_id=doc_id,
+            page_count=page_count,
+            page_statuses=page_statuses,
+            max_cpu_workers=max_cpu_workers,
+            on_stage=on_stage,
+        )
+    except Exception as error:
+        store.set_document_status(doc_id, "failed", _error_text(error))
+        logger.exception("Failed to ingest %s", file_path)
+        return _FileOutcome(status="failed")
 
 
 def ingest_directory(
@@ -173,146 +289,30 @@ def ingest_directory(
     store.create_batch(selected_batch_id, str(root), total_files=len(files))
     store.set_batch_status(selected_batch_id, "running")
 
-    files_processed = 0
-    files_skipped = 0
-    files_failed = 0
+    counts = {"processed": 0, "skipped": 0, "failed": 0}
     pages_parsed = 0
-
     for file_path in files:
-        if on_stage is not None:
-            on_stage("parsing")
-        resolved_path = str(file_path.resolve())
-        try:
-            file_hash, file_size = _hash_file(file_path)
-        except OSError as error:
-            _record_hash_failure(store, selected_batch_id, file_path, error)
-            files_failed += 1
-            continue
-
-        existing = store.get_document_by_hash(selected_batch_id, file_hash)
-        if existing is not None and existing["status"] == "indexed":
-            files_skipped += 1
-            continue
-
-        doc_id = (
-            str(existing["doc_id"])
-            if existing is not None
-            else _document_id(selected_batch_id, file_hash)
-        )
-        extension = file_path.suffix.lower()
-        if extension not in SUPPORTED_EXTENSIONS:
-            error_message = (
-                f"Unsupported file extension {extension or '(none)'}; "
-                "supported formats are PDF and DOCX."
-            )
-            store.upsert_document(
-                doc_id,
-                selected_batch_id,
-                resolved_path,
-                file_hash,
-                file_size,
-                status="failed",
-                error_message=error_message,
-            )
-            logger.warning("%s: %s", error_message, file_path)
-            files_failed += 1
-            continue
-
-        store.upsert_document(
-            doc_id,
+        outcome = _ingest_single_file(
+            store,
             selected_batch_id,
-            resolved_path,
-            file_hash,
-            file_size,
-            status="processing",
+            file_path,
+            max_cpu_workers=max_cpu_workers,
+            on_stage=on_stage,
         )
+        counts[outcome.status] += 1
+        pages_parsed += outcome.pages_parsed
 
-        try:
-            page_statuses = store.get_page_statuses(doc_id)
-            document_progress = _DocumentProgress(
-                store,
-                doc_id,
-                page_statuses,
-                on_stage,
-            )
-            document = store.get_document_by_hash(selected_batch_id, file_hash)
-            page_count = int(document["page_count"] or 0) if document else 0
-
-            if page_count:
-                first_page = _first_unfinished_page(page_count, page_statuses)
-                if first_page is None:
-                    store.set_document_status(doc_id, "indexed")
-                    files_skipped += 1
-                    continue
-                pages = _parse_file(
-                    file_path,
-                    extension,
-                    ParseFileOptions(
-                        max_cpu_workers=max_cpu_workers,
-                        page_range=(first_page, page_count),
-                        on_page=document_progress.save_page,
-                        on_page_count=document_progress.save_page_count,
-                        on_stage=on_stage,
-                        stream_pages=True,
-                    ),
-                )
-            else:
-                pages = _parse_file(
-                    file_path,
-                    extension,
-                    ParseFileOptions(
-                        max_cpu_workers=max_cpu_workers,
-                        on_page=document_progress.save_page,
-                        on_page_count=document_progress.save_page_count,
-                        on_stage=on_stage,
-                        stream_pages=True,
-                    ),
-                )
-                page_count = document_progress.page_count
-                if page_count == 0:
-                    page_count = max((page.page_number for page in pages), default=0)
-                    store.set_document_page_count(doc_id, page_count)
-
-            for page in pages:
-                document_progress.save_page(page)
-            pages_parsed += document_progress.pages_parsed
-
-            final_statuses = store.get_page_statuses(doc_id)
-            if _first_unfinished_page(page_count, final_statuses) is not None:
-                raise RuntimeError(
-                    f"Parser returned incomplete pages for {file_path.name}"
-                )
-            store.set_document_status(doc_id, "indexed")
-            files_processed += 1
-        except Exception as error:
-            error_message = _error_text(error)
-            store.set_document_status(doc_id, "failed", error_message)
-            logger.exception("Failed to ingest %s", file_path)
-            files_failed += 1
-
-    status = "completed_with_errors" if files_failed else "completed"
+    status = "completed_with_errors" if counts["failed"] else "completed"
     store.set_batch_status(selected_batch_id, status)
     return BatchResult(
         batch_id=selected_batch_id,
         status=status,
         total_files=len(files),
-        files_processed=files_processed,
-        files_skipped=files_skipped,
-        files_failed=files_failed,
+        files_processed=counts["processed"],
+        files_skipped=counts["skipped"],
+        files_failed=counts["failed"],
         pages_parsed=pages_parsed,
     )
-
-
-@dataclass(frozen=True)
-class ParseFileOptions:
-    """Options passed when dispatching a file to the PDF or DOCX parser."""
-
-    max_cpu_workers: int
-    page_range: tuple[int, int] | None = None
-    on_page: Callable[[ParsedPage], None] | None = None
-    on_page_count: Callable[[int], None] | None = None
-    on_stage: Callable[[str], None] | None = None
-    stream_pages: bool = False
 
 
 def _parse_file(

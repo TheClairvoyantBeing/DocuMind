@@ -34,7 +34,7 @@ jobs:
         run: uv run --with ruff==0.17.7 ruff check .
 
       - name: Run mypy 2.5.0
-        run: uv run --with mypy==2.5.0 mypy documind
+        run: uv run --with mypy==2.5.0 mypy documind benchmarks
 
       - name: Run pytest 9.2.0
         run: uv run --with pytest==9.2.0 pytest -q

@@ -96,9 +96,23 @@ Run the unit tests and deterministic citation/refusal check:
 ```powershell
 uv run pytest -q
 uv run ruff check .
-uv run mypy .
+uv run mypy documind benchmarks
 uv run python evals\run_eval.py --baseline
 ```
+
+### Measured metrics (v0.2.0)
+
+| Check | Command | Measured Result |
+| :--- | :--- | :--- |
+| Full test suite (incl. real PDF/DOCX e2e) | `uv run pytest -q` | **91 passed** (1 warning, zero network dependency) |
+| Deterministic golden eval (29 cases: 24 answerable, 5 unanswerable) | `uv run python evals\run_eval.py --baseline` | `retrieval_recall=1.0`, `span_verification_rate=1.0`, `citation_precision=1.0`, `unanswerable_refusal_rate=1.0` |
+| Static typing (`strict = true` on `documind.api.*`, `documind.rag.*`) | `uv run mypy documind benchmarks` | **0 errors** (24 source files) |
+| Linting | `uv run ruff check .` | **All checks passed** |
+
+End-to-end real document verification (`tests/test_real_document_eval.py`) generates a real
+3-page PDF (`pypdf`) and DOCX with paragraph + table (`python-docx`), runs SQLite checkpoint
+ingestion, LanceDB hybrid indexing, verified verbatim citation extraction, and unanswerable
+refusal with zero external network calls.
 
 Model-backed evaluations are available separately:
 
@@ -125,10 +139,13 @@ your local environment.
 
 ## Hardware and model notes
 
-DocuMind limits CPU-heavy Docling work to at most two workers, streams documents
-through page checkpoints, and keeps embeddings and reranking on CPU. GPU OCR remains
-deferred until evaluation shows a material need. See `pyproject.toml` for dependencies
-and optional extras.
+DocuMind limits CPU-heavy Docling work to at most two workers (`max_cpu_workers` in `1..2`,
+default `1` for memory-constrained 16 GB Windows laptops where spawn duplicates process memory;
+use `2` only when ingesting multi-page scanned PDFs on systems with ample headroom), streams
+documents through page checkpoints, and keeps embeddings and reranking on CPU. Background
+in-memory job tracking is capped at `max_jobs = 256` (evicting completed/failed jobs first).
+GPU OCR remains deferred until evaluation shows a material need. See `pyproject.toml` for
+dependencies and optional extras.
 
 ## Tech Stack
 

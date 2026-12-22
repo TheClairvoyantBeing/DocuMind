@@ -184,7 +184,7 @@ class LanceChunkStore:
                 f"batch_id = '{escaped_batch_id}'",
                 prefilter=True,
             )
-        rows = search.limit(limit).to_list()
+        rows: list[dict[str, Any]] = list(search.limit(limit).to_list())
         for row in rows:
             bbox_json = row.pop("bbox_json", None)
             row["bbox"] = json.loads(bbox_json) if bbox_json else None

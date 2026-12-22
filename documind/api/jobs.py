@@ -6,27 +6,82 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MAX_JOBS = 256
+_TERMINAL_STAGES = frozenset({"completed", "failed"})
+
+
+class IngestionSummary(Protocol):
+    """Minimal ingestion result contract required by the job runner."""
+
+    @property
+    def files_processed(self) -> int: ...
+
+
+class IndexingSummary(Protocol):
+    """Minimal indexing result contract required by the job runner."""
+
+    @property
+    def pages_indexed(self) -> int: ...
+
+    @property
+    def chunks_indexed(self) -> int: ...
+
+
+class CheckpointStoreProtocol(Protocol):
+    """Minimal checkpoint store contract used when recording job failures."""
+
+    def set_batch_status(self, batch_id: str, status: str) -> None: ...
+
 
 class BatchJobManager:
-    """Thread-safe in-memory tracker for active batch ingestion/indexing jobs."""
+    """Thread-safe, bounded in-memory tracker for batch ingestion/indexing jobs."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_jobs: int = DEFAULT_MAX_JOBS) -> None:
+        if max_jobs < 1:
+            raise ValueError("max_jobs must be at least 1")
+        self._max_jobs = max_jobs
         self._jobs: dict[str, dict[str, object]] = {}
         self._lock = threading.Lock()
+
+    @property
+    def max_jobs(self) -> int:
+        return self._max_jobs
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._jobs)
 
     def register(self, batch_id: str, total_files: int) -> None:
         now = time.monotonic()
         with self._lock:
+            self._jobs.pop(batch_id, None)
             self._jobs[batch_id] = {
                 "stage": "queued",
                 "started_at": now,
                 "phase_started_at": now,
                 "total_files": total_files,
             }
+            self._evict_if_needed_locked()
+
+    def _evict_if_needed_locked(self) -> None:
+        while len(self._jobs) > self._max_jobs:
+            evict_key = next(
+                (
+                    key
+                    for key, value in self._jobs.items()
+                    if value.get("stage") in _TERMINAL_STAGES
+                ),
+                None,
+            )
+            if evict_key is None:
+                evict_key = next(iter(self._jobs))
+            self._jobs.pop(evict_key, None)
 
     def update(self, batch_id: str, **values: object) -> None:
         with self._lock:
@@ -45,6 +100,19 @@ class BatchJobManager:
         with self._lock:
             job = self._jobs.get(batch_id)
             return dict(job) if job is not None else None
+
+
+@dataclass(frozen=True)
+class BatchJobDependencies:
+    """Typed dependencies injected into :func:`run_batch_job`."""
+
+    job_manager: BatchJobManager
+    checkpoint_path: Path
+    lance_path: Path
+    ingest_fn: Callable[..., IngestionSummary]
+    index_fn: Callable[..., IndexingSummary]
+    status_fn: Callable[[str, Path], dict[str, str | int] | None]
+    store_cls: Callable[[Path], CheckpointStoreProtocol]
 
 
 def validate_persisted_sources(raw_sources: object) -> list[dict[str, object]]:
@@ -176,48 +244,41 @@ def _compute_progress(
 ) -> float | None:
     if stage == "completed":
         return 100.0
-    if page_counts_complete and pages_total:
-        if stage == "indexing":
-            return 50.0 + 50.0 * min(1.0, pages_indexed / pages_total)
-        return 50.0 * min(1.0, pages_parsed / pages_total)
-    return None
+    if not page_counts_complete or not pages_total:
+        return None
+    if stage == "indexing":
+        return 50.0 + 50.0 * min(1.0, pages_indexed / pages_total)
+    return 50.0 * min(1.0, pages_parsed / pages_total)
 
 
 def run_batch_job(
-    job_manager: BatchJobManager,
     batch_id: str,
     batch_dir: Path,
-    checkpoint_path: Path,
-    lance_path: Path,
-    *,
-    ingest_fn: Callable[..., object],
-    index_fn: Callable[..., object],
-    status_fn: Callable[..., object],
-    store_cls: type,
+    deps: BatchJobDependencies,
 ) -> None:
     """Execute ingestion and indexing for an uploaded batch, recording stage transitions."""
-    job_manager.set_stage(batch_id, "parsing")
+    deps.job_manager.set_stage(batch_id, "parsing")
     try:
-        ingestion = ingest_fn(
+        ingestion = deps.ingest_fn(
             batch_dir,
-            checkpoint_path,
+            deps.checkpoint_path,
             batch_id=batch_id,
-            on_stage=lambda stage: job_manager.set_stage(batch_id, stage),
+            on_stage=lambda stage: deps.job_manager.set_stage(batch_id, stage),
         )
         if ingestion.files_processed:
-            job_manager.set_stage(batch_id, "indexing")
-            indexing = index_fn(batch_id, checkpoint_path, lance_path)
-            job_manager.update(
+            deps.job_manager.set_stage(batch_id, "indexing")
+            indexing = deps.index_fn(batch_id, deps.checkpoint_path, deps.lance_path)
+            deps.job_manager.update(
                 batch_id,
                 indexed_pages=indexing.pages_indexed,
                 indexed_chunks=indexing.chunks_indexed,
             )
-        job_manager.update(batch_id, stage="completed")
+        deps.job_manager.update(batch_id, stage="completed")
     except Exception as error:
         logger.exception("Background processing failed for batch %s", batch_id)
-        if status_fn(batch_id, checkpoint_path) is not None:
-            store_cls(checkpoint_path).set_batch_status(batch_id, "failed")
-        job_manager.update(
+        if deps.status_fn(batch_id, deps.checkpoint_path) is not None:
+            deps.store_cls(deps.checkpoint_path).set_batch_status(batch_id, "failed")
+        deps.job_manager.update(
             batch_id,
             stage="failed",
             error=f"{type(error).__name__}: {error}",

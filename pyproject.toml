@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "documind"
-version = "0.1.0"
+version = "0.2.0"
 description = "Windows-native, local-first document intelligence engine (3-tier parsing, LanceDB hybrid RAG, verifiable citations) tuned for 4 GB VRAM / 16 GB RAM."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -74,3 +74,10 @@ strict = false
 warn_unused_ignores = true
 ignore_missing_imports = true
 explicit_package_bases = true
+
+[[tool.mypy.overrides]]
+module = ["documind.api.*", "documind.rag.*"]
+strict = true
+disallow_subclassing_any = false
+disallow_untyped_decorators = false
+ignore_missing_imports = true

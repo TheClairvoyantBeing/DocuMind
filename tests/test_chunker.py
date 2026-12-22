@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from documind.indexing.chunker import chunk_pages, normalize_for_coverage
+from documind.indexing.chunker import _split_text, chunk_pages, normalize_for_coverage
 from documind.ingestion.parser import BoundingBox, ParsedBlock, ParsedPage, ParserTier
 
 
@@ -114,3 +114,39 @@ def test_chunker_rejects_invalid_configuration() -> None:
         chunk_pages(page, doc_id="", batch_id="batch")
     with pytest.raises(ValueError, match="batch_id"):
         chunk_pages(page, doc_id="doc", batch_id="")
+
+
+@pytest.mark.parametrize(
+    ("chunk_size", "overlap"),
+    [
+        (0, 0),
+        (-5, 0),
+        (10, -1),
+        (10, 10),
+        (10, 15),
+        (True, 0),
+        (10, True),
+    ],
+)
+def test_split_text_and_chunk_pages_reject_invalid_bounds(
+    chunk_size: int, overlap: int
+) -> None:
+    page = [_page(1, (ParsedBlock("alpha beta gamma delta", "paragraph", None),))]
+    with pytest.raises(ValueError):
+        _split_text("alpha beta gamma delta", chunk_size, overlap)
+    with pytest.raises(ValueError):
+        chunk_pages(
+            page,
+            doc_id="doc",
+            batch_id="batch",
+            max_characters=chunk_size,
+            overlap_characters=overlap,
+        )
+
+
+def test_split_text_handles_unbreakable_long_token_within_ceiling() -> None:
+    text = "x" * 150
+    chunks = _split_text(text, max_characters=10, overlap_characters=9)
+    assert chunks
+    assert all(len(chunk) <= 10 for chunk in chunks)
+

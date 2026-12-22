@@ -12,15 +12,11 @@ from typing import Protocol
 
 import numpy as np
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-from documind.indexing.chunker import TextChunk  # noqa: E402
-from documind.indexing.embeddings import BgeM3OnnxEmbedder  # noqa: E402
-from documind.indexing.store import LanceChunkStore  # noqa: E402
-from documind.rag.reranker import CpuOnnxBgeReranker  # noqa: E402
-from documind.rag.retriever import CandidateReranker, HybridRetriever  # noqa: E402
+from documind.indexing.chunker import TextChunk
+from documind.indexing.embeddings import BgeM3OnnxEmbedder
+from documind.indexing.store import LanceChunkStore
+from documind.rag.reranker import CpuOnnxBgeReranker
+from documind.rag.retriever import CandidateReranker, HybridRetriever
 
 DEFAULT_MANIFEST = Path(__file__).parent / "golden_set" / "manifest.json"
 EVAL_BATCH_ID = "golden-eval"

@@ -28,6 +28,33 @@ class IndexBatchResult:
     chunks_indexed: int
 
 
+def _parse_bbox(raw_bbox: object) -> BoundingBox | None:
+    if raw_bbox is None:
+        return None
+    if not isinstance(raw_bbox, dict):
+        raise ValueError("Persisted page block has an invalid bounding box")
+    origin = raw_bbox.get("coordinate_origin")
+    if origin is not None and not isinstance(origin, str):
+        raise ValueError("Persisted bounding-box origin must be a string or null")
+    return BoundingBox(
+        left=float(raw_bbox["left"]),
+        top=float(raw_bbox["top"]),
+        right=float(raw_bbox["right"]),
+        bottom=float(raw_bbox["bottom"]),
+        coordinate_origin=origin,
+    )
+
+
+def _parse_block(raw_block: object) -> ParsedBlock:
+    if not isinstance(raw_block, dict):
+        raise ValueError("Persisted page contains an invalid block")
+    text = raw_block.get("text")
+    label = raw_block.get("label")
+    if not isinstance(text, str) or not isinstance(label, str):
+        raise ValueError("Persisted page block is missing text or label")
+    return ParsedBlock(text=text, label=label, bbox=_parse_bbox(raw_block.get("bbox")))
+
+
 def _parsed_page(content_json: str) -> ParsedPage:
     payload = json.loads(content_json)
     if not isinstance(payload, dict):
@@ -35,32 +62,9 @@ def _parsed_page(content_json: str) -> ParsedPage:
     parser_tier = payload.get("parser_tier")
     if parser_tier not in {"tier0_native", "tier1_docling", "tier2_vlm"}:
         raise ValueError(f"Unknown parser tier in persisted page: {parser_tier!r}")
-
     raw_blocks = payload.get("blocks")
     if not isinstance(raw_blocks, list):
         raise ValueError("Persisted page content is missing its blocks")
-    blocks: list[ParsedBlock] = []
-    for raw_block in raw_blocks:
-        if not isinstance(raw_block, dict):
-            raise ValueError("Persisted page contains an invalid block")
-        text = raw_block.get("text")
-        label = raw_block.get("label")
-        if not isinstance(text, str) or not isinstance(label, str):
-            raise ValueError("Persisted page block is missing text or label")
-        raw_bbox = raw_block.get("bbox")
-        bbox = None
-        if raw_bbox is not None:
-            if not isinstance(raw_bbox, dict):
-                raise ValueError("Persisted page block has an invalid bounding box")
-            bbox = BoundingBox(
-                left=float(raw_bbox["left"]),
-                top=float(raw_bbox["top"]),
-                right=float(raw_bbox["right"]),
-                bottom=float(raw_bbox["bottom"]),
-                coordinate_origin=_coordinate_origin(raw_bbox),
-            )
-        blocks.append(ParsedBlock(text=text, label=label, bbox=bbox))
-
     page_number = payload.get("page_number")
     confidence = payload.get("confidence")
     if not isinstance(page_number, int):
@@ -71,15 +75,88 @@ def _parsed_page(content_json: str) -> ParsedPage:
         page_number=page_number,
         parser_tier=parser_tier,
         confidence=float(confidence) if confidence is not None else None,
-        blocks=tuple(blocks),
+        blocks=tuple(_parse_block(raw_block) for raw_block in raw_blocks),
     )
 
 
-def _coordinate_origin(bbox_data: dict[str, object]) -> str | None:
-    origin = bbox_data.get("coordinate_origin")
-    if origin is not None and not isinstance(origin, str):
-        raise ValueError("Persisted bounding-box origin must be a string or null")
-    return origin
+def _index_single_page(
+    connection: sqlite3.Connection,
+    store: LanceChunkStore,
+    embedder: TextEmbedder,
+    *,
+    batch_id: str,
+    doc_id: str,
+    page_number: int,
+) -> int:
+    content_row = connection.execute(
+        """
+        SELECT content_json FROM pages
+        WHERE doc_id = ? AND page_number = ? AND status = 'parsed'
+        """,
+        (doc_id, page_number),
+    ).fetchone()
+    if content_row is None or content_row["content_json"] is None:
+        raise ValueError(f"Parsed page is missing content: {doc_id}, page {page_number}")
+
+    page = _parsed_page(str(content_row["content_json"]))
+    if page.page_number != page_number:
+        raise ValueError(
+            f"Persisted page number mismatch for {doc_id}: "
+            f"checkpoint={page_number}, content={page.page_number}"
+        )
+    chunks = chunk_pages([page], doc_id=doc_id, batch_id=batch_id)
+    if chunks:
+        vectors = embedder.encode([chunk.text for chunk in chunks])
+        store.upsert(chunks, vectors)
+
+    with connection:
+        connection.execute(
+            """
+            UPDATE pages SET status = 'indexed',
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE doc_id = ? AND page_number = ? AND status = 'parsed'
+            """,
+            (doc_id, page_number),
+        )
+    return len(chunks)
+
+
+def _index_document_pages(
+    connection: sqlite3.Connection,
+    store: LanceChunkStore,
+    embedder: TextEmbedder,
+    batch_id: str,
+    doc_id: str,
+) -> tuple[int, int]:
+    page_rows = connection.execute(
+        """
+        SELECT page_number FROM pages
+        WHERE doc_id = ? AND status = 'parsed'
+        ORDER BY page_number
+        """,
+        (doc_id,),
+    ).fetchall()
+    chunks_indexed = 0
+    for row in page_rows:
+        chunks_indexed += _index_single_page(
+            connection,
+            store,
+            embedder,
+            batch_id=batch_id,
+            doc_id=doc_id,
+            page_number=int(row["page_number"]),
+        )
+    return len(page_rows), chunks_indexed
+
+
+def _ensure_store_indexes(store: LanceChunkStore, pages_indexed: int) -> None:
+    row_count = store.table.count_rows()
+    if not row_count:
+        return
+    if pages_indexed or not store.has_index_for_column("text"):
+        store.ensure_text_index()
+    if row_count >= 256 and (pages_indexed or not store.has_index_for_column("vector")):
+        store.ensure_vector_index()
 
 
 def index_batch(
@@ -93,9 +170,7 @@ def index_batch(
     """Index parsed pages independently; a page is checkpointed only after its upsert."""
     if not batch_id.strip():
         raise ValueError("batch_id must not be empty")
-    if embedder is None:
-        embedder = BgeM3OnnxEmbedder()
-
+    active_embedder = embedder if embedder is not None else BgeM3OnnxEmbedder()
     connection = sqlite3.connect(sqlite_path)
     try:
         connection.row_factory = sqlite3.Row
@@ -105,7 +180,6 @@ def index_batch(
         ).fetchone()
         if batch is None:
             raise ValueError(f"Batch not found: {batch_id}")
-
         documents = connection.execute(
             """
             SELECT doc_id FROM documents
@@ -114,71 +188,19 @@ def index_batch(
             """,
             (batch_id,),
         ).fetchall()
-        store = LanceChunkStore(
-            Path(lance_path),
-            vector_dimension=vector_dimension,
-        )
+        store = LanceChunkStore(Path(lance_path), vector_dimension=vector_dimension)
         pages_indexed = 0
         chunks_indexed = 0
         documents_seen = 0
-
         for document in documents:
-            doc_id = str(document["doc_id"])
-            page_numbers = connection.execute(
-                """
-                SELECT page_number FROM pages
-                WHERE doc_id = ? AND status = 'parsed'
-                ORDER BY page_number
-                """,
-                (doc_id,),
-            ).fetchall()
-            if page_numbers:
+            doc_pages, doc_chunks = _index_document_pages(
+                connection, store, active_embedder, batch_id, str(document["doc_id"])
+            )
+            if doc_pages:
                 documents_seen += 1
-
-            for page_number_row in page_numbers:
-                page_number = int(page_number_row["page_number"])
-                content_row = connection.execute(
-                    """
-                    SELECT content_json FROM pages
-                    WHERE doc_id = ? AND page_number = ? AND status = 'parsed'
-                    """,
-                    (doc_id, page_number),
-                ).fetchone()
-                if content_row is None or content_row["content_json"] is None:
-                    raise ValueError(
-                        f"Parsed page is missing content: {doc_id}, page {page_number}"
-                    )
-
-                page = _parsed_page(str(content_row["content_json"]))
-                if page.page_number != page_number:
-                    raise ValueError(
-                        f"Persisted page number mismatch for {doc_id}: "
-                        f"checkpoint={page_number}, content={page.page_number}"
-                    )
-                chunks = chunk_pages([page], doc_id=doc_id, batch_id=batch_id)
-                if chunks:
-                    vectors = embedder.encode([chunk.text for chunk in chunks])
-                    store.upsert(chunks, vectors)
-                    chunks_indexed += len(chunks)
-
-                with connection:
-                    connection.execute(
-                        """
-                        UPDATE pages SET status = 'indexed',
-                            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                        WHERE doc_id = ? AND page_number = ? AND status = 'parsed'
-                        """,
-                        (doc_id, page_number),
-                    )
-                pages_indexed += 1
-
-        if store.table.count_rows():
-            if pages_indexed or not store.has_index_for_column("text"):
-                store.ensure_text_index()
-            if store.table.count_rows() >= 256 and (
-                pages_indexed or not store.has_index_for_column("vector")
-            ):
-                store.ensure_vector_index()
+            pages_indexed += doc_pages
+            chunks_indexed += doc_chunks
+        _ensure_store_indexes(store, pages_indexed)
         return IndexBatchResult(
             batch_id=batch_id,
             documents_seen=documents_seen,
@@ -208,8 +230,7 @@ def delete_indexed_batch(
     finally:
         connection.close()
 
-    store = LanceChunkStore(Path(lance_path), vector_dimension=vector_dimension)
-    store.delete_batch(batch_id)
+    LanceChunkStore(Path(lance_path), vector_dimension=vector_dimension).delete_batch(batch_id)
 
     connection = sqlite3.connect(sqlite_path)
     try:
@@ -232,10 +253,7 @@ def delete_indexed_document(
     connection = sqlite3.connect(sqlite_path)
     try:
         row = connection.execute(
-            """
-            SELECT file_path FROM documents
-            WHERE batch_id = ? AND doc_id = ?
-            """,
+            "SELECT file_path FROM documents WHERE batch_id = ? AND doc_id = ?",
             (batch_id, doc_id),
         ).fetchone()
         if row is None:
@@ -244,10 +262,9 @@ def delete_indexed_document(
     finally:
         connection.close()
 
-    LanceChunkStore(
-        Path(lance_path),
-        vector_dimension=vector_dimension,
-    ).delete_document(batch_id, doc_id)
+    LanceChunkStore(Path(lance_path), vector_dimension=vector_dimension).delete_document(
+        batch_id, doc_id
+    )
 
     connection = sqlite3.connect(sqlite_path)
     try:
